@@ -1,0 +1,29 @@
+version: "3.9"
+
+services:
+  airflow-standalone:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        AIRFLOW_VERSION: "3.1.7"
+        PYTHON_VERSION: "3.11"
+    container_name: airflow-standalone
+    environment:
+      AIRFLOW_HOME: /opt/airflow
+      # How often (seconds) the DAG processor scans for new/changed DAG files.
+      # Default is 300 s — lower it for faster DAG discovery during development.
+      AIRFLOW__DAG_PROCESSOR__REFRESH_INTERVAL: 30
+    volumes:
+      # Persist Airflow metadata (DB, logs, generated files) across restarts
+      - airflow-data:/opt/airflow
+      # Mount local dags folder into the container
+      - ./dags:/opt/airflow/dags
+      # Mount local data folder — SQLite .db files live here
+      - ./data:/opt/airflow/data
+    ports:
+      - "8080:8080"
+    restart: unless-stopped
+
+volumes:
+  airflow-data:
