@@ -17,10 +17,10 @@ services:
     volumes:
       # Persist Airflow metadata (DB, logs, generated files) across restarts
       - airflow-data:/opt/airflow
-      # Mount local dags folder into the container
-      - ./dags:/opt/airflow/dags
-      # Mount local data folder — SQLite .db files live here
-      - ./data:/opt/airflow/data
+      # Mount shared dags folder (project root) into the container
+      - ../dags:/opt/airflow/dags
+      # Mount shared data folder — SQLite .db files live here
+      - ../data:/opt/airflow/data
     ports:
       - "8080:8080"
     restart: unless-stopped

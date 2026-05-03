@@ -1,2 +1,19 @@
 .idea/
 __pycache__
+.claude
+
+# Shared data folder (sqlite .db files for the standalone setup)
+data/*
+!data/.gitkeep
+
+# Celery local state (logs, configs generated at runtime, secrets)
+airflow-celery/logs/*
+!airflow-celery/logs/.gitkeep
+airflow-celery/config/*
+!airflow-celery/config/.gitkeep
+airflow-celery/plugins/*
+!airflow-celery/plugins/.gitkeep
+airflow-celery/.env
+airflow_celery/logs/*
+
+dags/__pycache__

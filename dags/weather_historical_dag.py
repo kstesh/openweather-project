@@ -42,7 +42,7 @@ def _city_dictionary(city: str):
 
 @dag(dag_id="weather_historical_dag",
     schedule="@daily",
-    start_date=datetime.now() - timedelta(days=10),
+    start_date=datetime(2026, 5, 1),
     catchup=True)
 def weather_historical_dag():
 
