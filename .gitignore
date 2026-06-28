@@ -4,7 +4,6 @@ __pycache__
 
 # Shared data folder (sqlite .db files for the standalone setup)
 data/*
-!data/.gitkeep
 
 # Celery local state (logs, configs generated at runtime, secrets)
 airflow-celery/logs/*
@@ -14,6 +13,8 @@ airflow-celery/config/*
 airflow-celery/plugins/*
 !airflow-celery/plugins/.gitkeep
 airflow-celery/.env
-airflow_celery/logs/*
+airflow-celery/logs/*
+airflow-celery/keys/*
+!airflow-celery/keys/.gitkeep
 
 dags/__pycache__
