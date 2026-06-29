@@ -165,7 +165,10 @@ def _quality_check(**context) -> dict:
             f"Record previously rejected; see gs://{bucket}/{rejected_path}"
         )
 
-    record = payload["record"]
+    # Source the record from the previous step's external store, not from XCom.
+    record = json.loads(
+        gcs.download(bucket_name=bucket, object_name=payload["processed_path"])
+    )
     city = record.get("city")
     failures: list[str] = []
 
@@ -244,6 +247,17 @@ def _quality_check(**context) -> dict:
     return {"record": record, "bucket": bucket, "validated_path": validated_path}
 
 
+def _read_validated(**context) -> dict:
+    ti = context["ti"]
+    qc = ti.xcom_pull(task_ids="quality_check")
+    bucket = qc["bucket"]
+    validated_path = qc["validated_path"]
+    gcs = GCSHook(gcp_conn_id=GCS_CONN_ID)
+    return json.loads(
+        gcs.download(bucket_name=bucket, object_name=validated_path)
+    )
+
+
 with DAG(
     dag_id="weather_processing_dag",
     schedule=[WEATHER_RAW_ASSET],
@@ -281,6 +295,11 @@ with DAG(
         python_callable=_quality_check,
     )
 
+    read_validated = PythonOperator(
+        task_id="read_validated",
+        python_callable=_read_validated,
+    )
+
     load_to_postgres = SQLExecuteQueryOperator(
         task_id="load_to_postgres",
         conn_id=PG_CONN_ID,
@@ -288,17 +307,17 @@ with DAG(
             INSERT INTO measures (
                 city, timestamp, lat, lon, temp, humidity, cloudiness, wind_speed
             ) VALUES (
-                '{{ ti.xcom_pull(task_ids='quality_check')['record']['city'] }}',
-                to_timestamp({{ ti.xcom_pull(task_ids='quality_check')['record']['timestamp'] }}),
-                {{ ti.xcom_pull(task_ids='quality_check')['record']['lat'] }},
-                {{ ti.xcom_pull(task_ids='quality_check')['record']['lon'] }},
-                {{ ti.xcom_pull(task_ids='quality_check')['record']['temp'] }},
-                {{ ti.xcom_pull(task_ids='quality_check')['record']['humidity'] }},
-                {{ ti.xcom_pull(task_ids='quality_check')['record']['cloudiness'] }},
-                {{ ti.xcom_pull(task_ids='quality_check')['record']['wind_speed'] }}
+                '{{ ti.xcom_pull(task_ids='read_validated')['city'] }}',
+                to_timestamp({{ ti.xcom_pull(task_ids='read_validated')['timestamp'] }}),
+                {{ ti.xcom_pull(task_ids='read_validated')['lat'] }},
+                {{ ti.xcom_pull(task_ids='read_validated')['lon'] }},
+                {{ ti.xcom_pull(task_ids='read_validated')['temp'] }},
+                {{ ti.xcom_pull(task_ids='read_validated')['humidity'] }},
+                {{ ti.xcom_pull(task_ids='read_validated')['cloudiness'] }},
+                {{ ti.xcom_pull(task_ids='read_validated')['wind_speed'] }}
             )
             ON CONFLICT (city, timestamp) DO NOTHING;
         """,
     )
 
-    resolve_event >> transform >> quality_check >> load_to_postgres
+    resolve_event >> transform >> quality_check >> read_validated >> load_to_postgres
