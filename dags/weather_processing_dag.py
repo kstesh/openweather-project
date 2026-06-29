@@ -1,9 +1,10 @@
 import json
 import logging
 import re
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from itertools import chain
 
+from airflow.exceptions import AirflowSkipException
 from airflow.models.param import Param
 from airflow.operators.python import PythonOperator
 from airflow.providers.common.sql.operators.sql import SQLExecuteQueryOperator
@@ -22,8 +23,30 @@ INGESTION_DAG_PREFIX = "weather_ingestion_dag_"
 def _processed_path(city: str, ds: str) -> str:
     return f"transformed/{city.lower()}-{ds}-record.json"
 
+def _validated_path(city: str, ds: str) -> str:
+    return f"validated/{city.lower()}-{ds}-record.json"
+
+def _rejected_path(city: str, ds: str) -> str:
+    return f"rejected/{city.lower()}-{ds}-record.json"
+
 def _kelvin_to_celsius(k: float) -> float:
     return round(k - 273.15, 2)
+
+
+# Schema declaration used by the schema/null portion of the quality check.
+EXPECTED_SCHEMA: dict[str, type | tuple[type, ...]] = {
+    "city":       str,
+    "timestamp":  (int, float),
+    "lat":        (int, float),
+    "lon":        (int, float),
+    "temp":       (int, float),
+    "humidity":   (int, float),
+    "cloudiness": (int, float),
+    "wind_speed": (int, float),
+}
+
+# Freshness window: record's reported timestamp must be within N days of `ds`.
+FRESHNESS_WINDOW_DAYS = 10
 
 def _resolve_event(**context) -> dict:
     triggering = context["triggering_asset_events"]
@@ -71,27 +94,33 @@ def _transform(**context) -> dict:
     processed_path = _processed_path(event["city"], event["ds"])
     gcs = GCSHook(gcp_conn_id=GCS_CONN_ID)
 
-    raw = json.loads(
-        gcs.download(bucket_name=bucket, object_name=event["object_path"])
-    )
-    head = raw["data"][0]
-    record = {
-        "city":       event["city"],
-        "timestamp":  head["dt"],
-        "lat":        raw["lat"],
-        "lon":        raw["lon"],
-        "temp":       _kelvin_to_celsius(head["temp"]),
-        "humidity":   head["humidity"],
-        "cloudiness": head["clouds"],
-        "wind_speed": head["wind_speed"],
-    }
-    gcs.upload(
-        bucket_name=bucket,
-        object_name=processed_path,
-        data=json.dumps(record),
-        mime_type="application/json",
-    )
-    log.info("Wrote processed record: gs://%s/%s", bucket, processed_path)
+    if gcs.exists(bucket_name=bucket, object_name=processed_path):
+        log.info("transform: reusing gs://%s/%s", bucket, processed_path)
+        record = json.loads(
+            gcs.download(bucket_name=bucket, object_name=processed_path)
+        )
+    else:
+        raw = json.loads(
+            gcs.download(bucket_name=bucket, object_name=event["object_path"])
+        )
+        head = raw["data"][0]
+        record = {
+            "city":       event["city"],
+            "timestamp":  head["dt"],
+            "lat":        raw["lat"],
+            "lon":        raw["lon"],
+            "temp":       _kelvin_to_celsius(head["temp"]),
+            "humidity":   head["humidity"],
+            "cloudiness": head["clouds"],
+            "wind_speed": head["wind_speed"],
+        }
+        gcs.upload(
+            bucket_name=bucket,
+            object_name=processed_path,
+            data=json.dumps(record),
+            mime_type="application/json",
+        )
+        log.info("Wrote processed record: gs://%s/%s", bucket, processed_path)
 
     return {
         "record": record,
@@ -102,26 +131,117 @@ def _transform(**context) -> dict:
 
 
 def _quality_check(**context) -> dict:
-    """Range checks against templated thresholds; raise on violation."""
+    """Schema / null / value-range / freshness checks; quarantine on failure.
+
+    All failures are collected (not fail-fast). On any failure the record is
+    written to ``gs://<bucket>/rejected/...`` together with the list of
+    reasons, then the task raises ``AirflowSkipException`` — the DagRun
+    finishes as skipped (not failed) and ``load_to_postgres`` is skipped too.
+
+    Resume: a prior validated or rejected copy short-circuits the checks.
+    """
     p = context["params"]
     ti = context["ti"]
     payload = ti.xcom_pull(task_ids="transform")
+    event   = ti.xcom_pull(task_ids="resolve_event")
+    bucket  = payload["bucket"]
+    validated_path = _validated_path(event["city"], event["ds"])
+    rejected_path  = _rejected_path(event["city"], event["ds"])
+    gcs = GCSHook(gcp_conn_id=GCS_CONN_ID)
+
+    if gcs.exists(bucket_name=bucket, object_name=validated_path):
+        log.info("quality_check: reusing gs://%s/%s", bucket, validated_path)
+        record = json.loads(
+            gcs.download(bucket_name=bucket, object_name=validated_path)
+        )
+        return {"record": record, "bucket": bucket, "validated_path": validated_path}
+
+    if gcs.exists(bucket_name=bucket, object_name=rejected_path):
+        log.warning(
+            "quality_check: previously rejected, skipping. See gs://%s/%s",
+            bucket, rejected_path,
+        )
+        raise AirflowSkipException(
+            f"Record previously rejected; see gs://{bucket}/{rejected_path}"
+        )
+
     record = payload["record"]
-    rules = (
+    city = record.get("city")
+    failures: list[str] = []
+
+    # Schema + null check
+    for col, expected in EXPECTED_SCHEMA.items():
+        if col not in record:
+            failures.append(f"schema: missing key '{col}'")
+            continue
+        v = record[col]
+        if v is None:
+            failures.append(f"null: '{col}' is None")
+            continue
+        if not isinstance(v, expected):
+            failures.append(
+                f"schema: '{col}' expected {expected}, got {type(v).__name__}={v!r}"
+            )
+
+    # Value-range checks (only meaningful if the column passed schema/null)
+    range_rules = (
         ("temp",       p["temp_min"],       p["temp_max"]),
         ("humidity",   p["humidity_min"],   p["humidity_max"]),
         ("wind_speed", p["wind_speed_min"], p["wind_speed_max"]),
     )
-    for col, lo, hi in rules:
+    for col, lo, hi in range_rules:
         v = record.get(col)
-        if v is None:
-            raise ValueError(f"quality_check: {col} missing for {record.get('city')}")
-        if not (lo <= v <= hi):
-            raise ValueError(
-                f"quality_check: {col}={v} out of range [{lo},{hi}] for {record.get('city')}"
-            )
-    log.info("Quality checks passed for %s", record.get("city"))
-    return payload
+        if isinstance(v, (int, float)) and not (lo <= v <= hi):
+            failures.append(f"range: {col}={v} out of [{lo},{hi}]")
+
+    # Freshness check
+    ts = record.get("timestamp")
+    if isinstance(ts, (int, float)):
+        try:
+            ds_date = datetime.strptime(event["ds"], "%Y-%m-%d").date()
+            record_date = datetime.fromtimestamp(ts, tz=timezone.utc).date()
+            delta_days = abs((record_date - ds_date).days)
+            if delta_days > FRESHNESS_WINDOW_DAYS:
+                failures.append(
+                    f"freshness: record date {record_date} is {delta_days}d from "
+                    f"ds={ds_date} (window={FRESHNESS_WINDOW_DAYS}d)"
+                )
+        except (ValueError, OSError, OverflowError) as exc:
+            failures.append(f"freshness: could not parse timestamp ({exc})")
+
+    if failures:
+        gcs.upload(
+            bucket_name=bucket,
+            object_name=rejected_path,
+            data=json.dumps(
+                {
+                    "record": record,
+                    "city": city,
+                    "ds": event["ds"],
+                    "failures": failures,
+                }
+            ),
+            mime_type="application/json",
+        )
+        log.warning(
+            "Quality checks FAILED for %s; quarantined to gs://%s/%s; reasons=%s",
+            city, bucket, rejected_path, failures,
+        )
+        raise AirflowSkipException(
+            f"{len(failures)} quality check(s) failed; record quarantined"
+        )
+
+    gcs.upload(
+        bucket_name=bucket,
+        object_name=validated_path,
+        data=json.dumps(record),
+        mime_type="application/json",
+    )
+    log.info(
+        "Quality checks passed for %s; wrote gs://%s/%s",
+        city, bucket, validated_path,
+    )
+    return {"record": record, "bucket": bucket, "validated_path": validated_path}
 
 
 with DAG(
